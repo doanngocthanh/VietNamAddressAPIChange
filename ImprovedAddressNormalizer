@@ -1,0 +1,218 @@
+# address_normalizer.py
+import unicodedata
+import re
+from typing import List, Dict, Optional
+import json
+import logging
+
+class ImprovedAddressNormalizer:
+    """Improved address normalizer với cấu hình lưu trong database"""
+    
+    def __init__(self, db_manager=None):
+        self.db_manager = db_manager
+        self.config = {}
+        self.logger = logging.getLogger(__name__)
+        
+        if db_manager:
+            self._load_config_from_db()
+        else:
+            self._load_default_config()
+    
+    def _load_config_from_db(self):
+        """Load cấu hình từ database, nếu thiếu thì insert mặc định"""
+        try:
+            config_rows = self.db_manager.get_normalizer_config('default')
+            if not config_rows or len(config_rows) < 3:
+                self.logger.warning("No configuration found in the database. Inserting default configuration.")
+                self._load_default_config()
+                # Insert default config into DB
+                for key, value in self.config.items():
+                    if isinstance(value, dict):
+                        value_json = json.dumps(value)
+                    elif isinstance(value, list):
+                        value_json = json.dumps(value)
+                    else:
+                        value_json = str(value)
+                    self.db_manager.update_normalizer_config('default', key, value_json, f'Default {key}')
+                config_rows = self.db_manager.get_normalizer_config('default')
+            # Convert DB config to dict
+            self.config = {}
+            for row in config_rows:
+                val = row['config_value']
+                try:
+                    val = json.loads(val)
+                except Exception:
+                    pass
+                self.config[row['config_key']] = val
+            self.logger.info("Loaded normalizer config from database")
+        except Exception as e:
+            self.logger.warning(f"Could not load config from DB: {e}. Using defaults.")
+            self._load_default_config()
+    
+    def _load_default_config(self):
+        """Load cấu hình mặc định"""
+        self.config = {
+            'number_mapping': {
+                'mot': '1', 'hai': '2', 'ba': '3', 'bon': '4', 'nam': '5',
+                'sau': '6', 'bay': '7', 'tam': '8', 'chin': '9', 'muoi': '10',
+                'one': '1', 'two': '2', 'three': '3', 'four': '4', 'five': '5',
+                'six': '6', 'seven': '7', 'eight': '8', 'nine': '9', 'ten': '10',
+                'eleven': '11', 'twelve': '12', 'thirteen': '13', 'fourteen': '14', 'fifteen': '15',
+                'sixteen': '16', 'seventeen': '17', 'eighteen': '18', 'nineteen': '19', 'twenty': '20',
+                'first': '1', 'second': '2', 'third': '3', 'fourth': '4', 'fifth': '5'
+            },
+            'abbreviation_mapping': {
+                'tp.hcm': 'thanh pho ho chi minh',
+                'tp.': 'thanh pho', 'tp ': 'thanh pho ',
+                'q.': 'quan ', 'q ': 'quan ', 'dist.': 'quan ', 'district': 'quan',
+                'p.': 'phuong ', 'p ': 'phuong ', 'ward': 'phuong', 'w.': 'phuong ', 'w ': 'phuong ',
+                'f.': 'phuong ', 'f ': 'phuong ',
+                'x.': 'xa ', 'x ': 'xa ', 'commune': 'xa',
+                'hcm': 'ho chi minh', 'saigon': 'ho chi minh', 'sg': 'ho chi minh',
+                'hcmc': 'ho chi minh', 'ho chi minh city': 'ho chi minh',
+                'hn': 'ha noi', 'hanoi': 'ha noi',
+                'dn': 'da nang', 'bmt': 'buon ma thuot', 'dl': 'da lat',
+                'city': 'thanh pho', 'province': 'tinh', 'town': 'thi xa'
+            },
+            'stop_words': ['va', 'cua', 'trong', 'ngoai', 'tren', 'duoi', 'o', 'tai', 'den', 'tu'],
+            'min_keyword_length': '2',
+            'max_prefix_length': '6'
+        }
+    
+    def normalize_text(self, text: str) -> str:
+        """Chuẩn hóa text với cấu hình từ database"""
+        if not text:
+            return ""
+        if isinstance(text, dict):
+            self.logger.error(f"Error normalizing text '{text}': input is a dict, not a string")
+            return ""
+        try:
+            # Loại bỏ dấu
+            text = unicodedata.normalize('NFD', text)
+            text = ''.join(c for c in text if unicodedata.category(c) != 'Mn')
+            text_lower = text.lower()
+            # Replace số viết bằng chữ
+            number_mapping = self.config.get('number_mapping', {})
+            for word_num, digit in number_mapping.items():
+                text_lower = re.sub(r'\b' + re.escape(word_num) + r'\b', digit, text_lower)
+            # Replace viết tắt và địa danh
+            abbreviation_mapping = self.config.get('abbreviation_mapping', {})
+            for old_text, new_text in abbreviation_mapping.items():
+                text_lower = text_lower.replace(old_text, new_text)
+            # Chuẩn hóa số với leading zero
+            text_lower = re.sub(r'\bphuong\s+0+(\d+)\b', r'phuong \1', text_lower)
+            text_lower = re.sub(r'\bquan\s+0+(\d+)\b', r'quan \1', text_lower)
+            text_lower = re.sub(r'\bxa\s+0+(\d+)\b', r'xa \1', text_lower)
+            # Loại bỏ ký tự đặc biệt và normalize spaces
+            text_lower = re.sub(r'[^-\w\s]', ' ', text_lower)
+            text_lower = re.sub(r'\s+', ' ', text_lower).strip()
+            return text_lower
+        except Exception as e:
+            self.logger.error(f"Error normalizing text '{text}': {e}")
+            return ""
+
+    def extract_keywords(self, address: str) -> List[str]:
+        """Trích xuất từ khóa từ địa chỉ"""
+        if isinstance(address, dict):
+            self.logger.error(f"Error generating address variations for '{address}': input is a dict, not a string")
+            return []
+        try:
+            normalized = self.normalize_text(address)
+            words = normalized.split()
+            stop_words = set(self.config.get('stop_words', []))
+            min_length = int(self.config.get('min_keyword_length', 2))
+            max_prefix = int(self.config.get('max_prefix_length', 6))
+            keywords = []
+            for word in words:
+                if len(word) >= min_length and word not in stop_words:
+                    keywords.append(word)
+                    # Thêm partial keywords cho từ dài
+                    if len(word) > 3:
+                        for i in range(2, min(len(word) + 1, max_prefix)):
+                            keywords.append(word[:i])
+            return list(set(keywords))
+        except Exception as e:
+            self.logger.error(f"Error extracting keywords from '{address}': {e}")
+            return []
+
+    def generate_address_variations(self, commune_data: Dict) -> List[str]:
+        """Tạo các biến thể của địa chỉ"""
+        variations = []
+        
+        ten_xa = commune_data.get('ten_phuong_xa', '')
+        cap_xa = commune_data.get('cap_xa', 'Xã')
+        ten_huyen = commune_data.get('ten_quan_huyen', '')
+        cap_huyen = commune_data.get('cap_huyen', 'Huyện')
+        ten_tinh = commune_data.get('ten_tinh', '')
+        cap_tinh = commune_data.get('cap_tinh', 'Tỉnh')
+
+        def create_number_variants(name):
+            variants = [name]
+            numbers = re.findall(r'\d+', name)
+            
+            if numbers:
+                for num in numbers:
+                    if len(num) == 1:
+                        variants.append(name.replace(num, f"0{num}"))
+                    elif num.startswith('0'):
+                        variants.append(name.replace(num, num.lstrip('0')))
+            
+            return variants
+
+        xa_variants = create_number_variants(ten_xa)
+        huyen_variants = create_number_variants(ten_huyen)
+
+        # Tạo các format khác nhau
+        for xa_var in xa_variants:
+            for huyen_var in huyen_variants:
+                variations.extend([
+                    f"{cap_xa} {xa_var}, {cap_huyen} {huyen_var}, {cap_tinh} {ten_tinh}",
+                    f"{xa_var}, {huyen_var}, {ten_tinh}",
+                    f"{ten_tinh}, {huyen_var}, {xa_var}",
+                    f"{xa_var} {huyen_var} {ten_tinh}",
+                    f"{xa_var}, {ten_tinh}",
+                    f"{xa_var} - {huyen_var} - {ten_tinh}",
+                    f"{xa_var} {ten_tinh}",
+                ])
+
+                # Biến thể tiếng Anh
+                eng_cap_xa = 'Ward' if 'Phường' in cap_xa else ('Commune' if 'Xã' in cap_xa else cap_xa)
+                eng_cap_huyen = 'District' if 'Quận' in cap_huyen or 'Huyện' in cap_huyen else cap_huyen
+                eng_cap_tinh = 'City' if 'Thành phố' in cap_tinh else ('Province' if 'Tỉnh' in cap_tinh else cap_tinh)
+
+                variations.extend([
+                    f"{eng_cap_xa} {xa_var}, {eng_cap_huyen} {huyen_var}, {ten_tinh} {eng_cap_tinh}",
+                    f"{xa_var} {eng_cap_xa}, {huyen_var} {eng_cap_huyen}, {ten_tinh}",
+                    f"{eng_cap_xa} {xa_var} {eng_cap_huyen} {huyen_var} {ten_tinh}",
+                ])
+
+        return list(set(variations))
+
+    def update_config(self, config_key: str, config_value, description: str = None):
+        """Cập nhật cấu hình và lưu vào database"""
+        self.config[config_key] = config_value
+        
+        if self.db_manager:
+            self.db_manager.update_normalizer_config(config_key, config_value, description)
+            self.logger.info(f"Updated config: {config_key}")
+
+    def get_config(self) -> Dict:
+        """Lấy toàn bộ cấu hình hiện tại"""
+        return self.config.copy()
+    
+    def calculate_simple_similarity(self, query: str, address: str) -> float:
+        """Tính similarity đơn giản giữa query và address"""
+        if not query or not address:
+            return 0.0
+
+        query_words = set(self.normalize_text(query).split())
+        address_words = set(self.normalize_text(address).split())
+
+        if not query_words:
+            return 0.0
+
+        # Jaccard similarity
+        intersection = len(query_words & address_words)
+        union = len(query_words | address_words)
+
+        return intersection / union if union > 0 else 0.0

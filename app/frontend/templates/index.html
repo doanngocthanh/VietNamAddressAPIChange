@@ -1,0 +1,236 @@
+
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Địa Chỉ Việt Nam - Workflow</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            margin: 40px;
+        }
+
+        h1 {
+            color: #2c3e50;
+        }
+
+        .workflow {
+            background: #f4f4f4;
+            padding: 20px;
+            border-radius: 8px;
+            margin-bottom: 30px;
+        }
+
+        .step {
+            margin-bottom: 20px;
+        }
+
+        .step-title {
+            font-weight: bold;
+            color: #2980b9;
+        }
+
+        .code {
+            background: #eaeaea;
+            padding: 10px;
+            border-radius: 4px;
+            font-size: 14px;
+        }
+
+        .actions {
+            margin-top: 30px;
+        }
+
+        button {
+            padding: 10px 20px;
+            margin-right: 10px;
+            background: #2980b9;
+            color: #fff;
+            border: none;
+            border-radius: 4px;
+            cursor: pointer;
+        }
+
+        button:disabled {
+            background: #aaa;
+        }
+
+        .result {
+            margin-top: 20px;
+            background: #eaf7ea;
+            padding: 10px;
+            border-radius: 4px;
+        }
+
+        input[type="text"] {
+            padding: 8px;
+            border-radius: 4px;
+            border: 1px solid #ccc;
+            width: 300px;
+        }
+    </style>
+    <script>
+        async function callApi(endpoint, method = 'POST', body = null) {
+            const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+            let options = { method, headers };
+            if (body) options.body = body;
+            const response = await fetch(endpoint, options);
+            return response.json();
+        }
+        async function fetchData() {
+            document.getElementById('result').innerText = 'Đang lấy dữ liệu...';
+            const res = await callApi('/api/fetch-data');
+            document.getElementById('result').innerText = JSON.stringify(res, null, 2);
+        }
+        async function processAddresses() {
+            document.getElementById('result').innerText = 'Đang xử lý địa chỉ...';
+            const res = await callApi('/api/process-addresses');
+            document.getElementById('result').innerText = JSON.stringify(res, null, 2);
+        }
+
+        async function trainModel() {
+            document.getElementById('result').innerText = 'Đang train model...';
+            const res = await callApi('/api/train');
+            document.getElementById('result').innerText = JSON.stringify(res, null, 2);
+        }
+
+        async function queryModel() {
+            const address = document.getElementById('query-address').value;
+            if (!address) return alert('Nhập địa chỉ để truy vấn!');
+            document.getElementById('result').innerText = 'Đang truy vấn...';
+            const res = await callApi('/api/query', 'POST', `address=${encodeURIComponent(address)}`);
+            let html = `<b>Kết quả truy vấn:</b><br>`;
+            let addresses = [];
+            if (res.results && Array.isArray(res.results)) {
+                html += '<ul>';
+                res.results.forEach((r, idx) => {
+                    addresses.push(r.full_address);
+                    html += `<li><b>${r.full_address}</b><br>`;
+                    html += `Tỉnh: ${r.province.name} (${r.province.code})<br>`;
+                    html += `Huyện: ${r.district.name} (${r.district.code})<br>`;
+                    html += `Xã: ${r.commune.name} (${r.commune.code})<br>`;
+                    html += `Keywords: <code>${r.keywords}</code><br>`;
+                    html += `Normalized query: <code>${r.normalized_query}</code><br>`;
+                    html += `<div style='margin-top:10px;'>Mã xã: <input type='text' id='ma_xa_${idx}' style='width:80px' placeholder='Mã xã' value='${r.commune.code}'> Mã tỉnh: <input type='text' id='ma_tinh_${idx}' style='width:80px' placeholder='Mã tỉnh' value='${r.province.code}'> <button onclick="convertAddressByCode(${idx})">Chuyển đổi địa chỉ mới</button></div>`;
+                    html += `<div id='converted-address-${idx}' style='margin-top:5px;color:green'></div>`;
+                    html += `</li><hr>`;
+                });
+                html += '</ul>';
+            } else if (res.result) {
+                addresses.push(res.result.full_address);
+                html += `<pre>${JSON.stringify(res.result, null, 2)}</pre>`;
+                html += `<div style='margin-top:10px;'>Mã xã: <input type='text' id='ma_xa_0' style='width:80px' placeholder='Mã xã' value='${res.result.commune.code}'> Mã tỉnh: <input type='text' id='ma_tinh_0' style='width:80px' placeholder='Mã tỉnh' value='${res.result.province.code}'> <button onclick="convertAddressByCode(0)">Chuyển đổi địa chỉ mới</button></div>`;
+                html += `<div id='converted-address-0' style='margin-top:5px;color:green'></div>`;
+            }
+            html += `<b>Thông tin model:</b><br><pre>${JSON.stringify(res.model_info, null, 2)}</pre>`;
+            document.getElementById('result').innerHTML = html;
+        }
+
+        async function convertAddressByCode(idx) {
+            const ma_xa = document.getElementById(`ma_xa_${idx}`).value;
+            const ma_tinh = document.getElementById(`ma_tinh_${idx}`).value;
+            if (!ma_xa || !ma_tinh) {
+                document.getElementById(`converted-address-${idx}`).innerHTML = `<span style='color:red'>Nhập mã xã và mã tỉnh!</span>`;
+                return;
+            }
+            document.getElementById(`converted-address-${idx}`).innerText = 'Đang chuyển đổi...';
+            const body = `ma_xa=${encodeURIComponent(ma_xa)}&ma_tinh=${encodeURIComponent(ma_tinh)}`;
+            const res = await callApi('/api/chuyendoi', 'POST', body);
+            if (res && res.new_address) {
+                document.getElementById(`converted-address-${idx}`).innerHTML = `<b>Địa chỉ mới:</b> <code>${res.new_address}</code>`;
+            } else {
+                document.getElementById(`converted-address-${idx}`).innerHTML = `<span style='color:red'>Không tìm thấy chuyển đổi phù hợp</span>`;
+            }
+        }
+
+        async function debugKeywords() {
+            const address = document.getElementById('debug-keywords-address').value;
+            if (!address) return alert('Nhập địa chỉ để debug!');
+            document.getElementById('debug-keywords-result').innerText = 'Đang debug...';
+            const res = await callApi('/api/debug-keywords', 'POST', `address=${encodeURIComponent(address)}`);
+            let html = `<b>Địa chỉ:</b> <code>${res.input}</code><br>`;
+            html += `<b>Keywords (basic):</b> <code>${JSON.stringify(res.keywords_basic, null, 2)}</code><br>`;
+            html += `<b>Keywords (comprehensive):</b> <code>${JSON.stringify(res.keywords_comprehensive, null, 2)}</code><br>`;
+            document.getElementById('debug-keywords-result').innerHTML = html;
+        }
+        async function generateVariations() {
+            const xa = document.getElementById('input-xa').value;
+            const huyen = document.getElementById('input-huyen').value;
+            const tinh = document.getElementById('input-tinh').value;
+            document.getElementById('address-variations-result').innerText = 'Đang sinh địa chỉ...';
+            // Gọi API backend để sinh variations
+            const body = `ten_phuong_xa=${encodeURIComponent(xa)}&ten_quan_huyen=${encodeURIComponent(huyen)}&ten_tinh=${encodeURIComponent(tinh)}`;
+            const res = await callApi('/api/generate-variations', 'POST', body);
+            let html = `<b>Địa chỉ đầu vào:</b><br>`;
+            html += `<b>Xã/Phường:</b> <code>${xa}</code><br>`;
+            html += `<b>Huyện/Quận:</b> <code>${huyen}</code><br>`;
+            html += `<b>Tỉnh/Thành phố:</b> <code>${tinh}</code><br>`;
+            html += `<b>Các địa chỉ hoàn chỉnh tự sinh:</b><ul>`;
+            (res.variations || []).forEach(v => {
+                html += `<li><code>${v}</code></li>`;
+            });
+            html += `</ul>`;
+            document.getElementById('address-variations-result').innerHTML = html;
+        }
+         async function loadAutoGeneratedData() {
+            document.getElementById('auto-generated-data-result').innerText = 'Đang tải dữ liệu...';
+            const res = await callApi('/api/auto-generated-data', 'GET');
+            let html = `<b>Dữ liệu tự sinh từ DB (200 dòng đầu):</b><ul>`;
+            (res.data || []).forEach(row => {
+                html += `<li><b>${row.full_address}</b><br>`;
+                html += `Normalized: <code>${row.normalized_address}</code><br>`;
+                html += `DB Keywords: <code>${row.db_keywords}</code><br>`;
+                html += `Auto Keywords: <code>${JSON.stringify(row.auto_keywords, null, 2)}</code><br>`;
+                html += `Auto Variations: <code>${JSON.stringify(row.auto_variations, null, 2)}</code><br>`;
+                html += `</li><hr>`;
+            });
+            html += `</ul>`;
+            document.getElementById('auto-generated-data-result').innerHTML = html;
+        }
+    </script>
+     <script>
+        async function runKeywordConsistency() {
+            document.getElementById('pipeline-debug-result').innerText = 'Đang kiểm tra...';
+            const res = await fetch('/api/debug/keyword-consistency');
+            const data = await res.json();
+            document.getElementById('pipeline-debug-result').innerText = JSON.stringify(data.result, null, 2);
+        }
+        async function runPipelineOptimize() {
+            document.getElementById('pipeline-debug-result').innerText = 'Đang tối ưu...';
+            const res = await fetch('/api/debug/pipeline-optimize');
+            const data = await res.json();
+            document.getElementById('pipeline-debug-result').innerText = JSON.stringify(data.result, null, 2);
+        }
+        </script>
+</head>
+
+<body>
+    <h1>Tra cứu địa chỉ Việt Nam</h1>
+    <div class="workflow">
+        <div class="step">
+            <div class="step-title">Truy vấn model đã train</div>
+            <input type="text" id="query-address" placeholder="Nhập địa chỉ để truy vấn..." />
+            <button onclick="queryModel()">Query Model</button>
+        </div>
+        <div id="result" class="result"></div>
+    </div>
+        <div class="step">
+            <div class="step-title">5. Debug từ khóa tự sinh từ địa chỉ</div>
+            <input type="text" id="debug-keywords-address" placeholder="Nhập địa chỉ để debug từ khóa..." />
+            <button onclick="debugKeywords()">Debug Keywords</button>
+        </div>
+            
+    </div>
+    <div id="result" class="result"></div>
+    <div id="debug-keywords-result" class="result"></div>
+            <hr>
+        <h3>Kiểm tra &amp; tối ưu pipeline</h3>
+        <button onclick="runKeywordConsistency()">Kiểm tra đồng bộ từ khóa</button>
+        <button onclick="runPipelineOptimize()">Tối ưu pipeline</button>
+        <div id="pipeline-debug-result" style="margin-top:10px;color:blue"></div>
+       
+</body>
+
+</html>

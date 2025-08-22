@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <title>Workflow Địa Chỉ Việt Nam</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 40px; }
+        h1 { color: #2c3e50; }
+        .workflow { background: #f4f4f4; padding: 20px; border-radius: 8px; }
+        .step { margin-bottom: 20px; }
+        .step-title { font-weight: bold; color: #2980b9; }
+        .code { background: #eaeaea; padding: 10px; border-radius: 4px; font-size: 14px; }
+    </style>
+</head>
+<body>
+    <h1>Workflow Địa Chỉ Việt Nam</h1>
+    <div class="workflow">
+        <div class="step">
+            <div class="step-title">1. Gọi SOAP API lấy dữ liệu hành chính</div>
+            <div class="code">VietnamAdministrativeAPIClient.get_provinces(), get_districts(), get_communes()</div>
+        </div>
+        <div class="step">
+            <div class="step-title">2. Lưu dữ liệu vào Database</div>
+            <div class="code">DataSyncManager._save_provinces(), _save_districts(), _save_communes()</div>
+        </div>
+        <div class="step">
+            <div class="step-title">3. Chuẩn hóa và xử lý dữ liệu địa chỉ</div>
+            <div class="code">ImprovedAddressNormalizer, AddressDataProcessor.process_all_addresses()</div>
+        </div>
+        <div class="step">
+            <div class="step-title">4. Tạo dữ liệu train và huấn luyện model</div>
+            <div class="code">TrainerService.train(), TrainerService.save_model()</div>
+        </div>
+        <div class="step">
+            <div class="step-title">5. Truy vấn kết quả</div>
+            <div class="code">TrainerService.get_model_info(), query địa chỉ</div>
+        </div>
+    </div>
+</body>
+</html>

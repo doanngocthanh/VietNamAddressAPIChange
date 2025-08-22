@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+zeep
+scikit-learn
+faiss-cpu
+sentence-transformers
+jinja2

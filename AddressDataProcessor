@@ -1,0 +1,266 @@
+# data_processor.py
+import json
+from typing import Dict, List, Optional
+from db_config import DatabaseManager
+from address_normalizer import ImprovedAddressNormalizer
+import logging
+
+
+class AddressDataProcessor:
+    """Xử lý và chuẩn hóa dữ liệu địa chỉ từ database thành training data"""
+    
+    def __init__(self, db_manager: DatabaseManager = None):
+        self.db_manager = db_manager or DatabaseManager()
+        self.normalizer = ImprovedAddressNormalizer(self.db_manager)
+        self.logger = logging.getLogger(__name__)
+    
+    def process_all_addresses(self) -> int:
+        """Xử lý tất cả địa chỉ từ raw data thành processed data"""
+        cursor = self.db_manager.conn.cursor()
+
+        # Xóa dữ liệu cũ
+        cursor.execute('DELETE FROM processed_addresses')
+
+        # Lấy tất cả địa chỉ đầy đủ 3 cấp
+        cursor.execute('''
+            SELECT
+                c.ma_phuong_xa, c.ten_phuong_xa, c.cap as cap_xa,
+                d.ma_quan_huyen, d.ten_quan_huyen, d.cap as cap_huyen,
+                p.ma_tinh, p.ten_tinh, p.cap as cap_tinh
+            FROM communes c
+            JOIN districts d ON c.ma_quan_huyen = d.ma_quan_huyen
+            JOIN provinces p ON c.ma_tinh = p.ma_tinh
+        ''')
+
+        results = cursor.fetchall()
+        processed_count = 0
+
+        self.logger.info(f"Processing {len(results)} addresses...")
+
+        for i, row in enumerate(results):
+            # Tạo địa chỉ đầy đủ
+            full_address = f"{row[1]}, {row[4]}, {row[7]}"
+            normalized_address = self.normalizer.normalize_text(full_address)
+
+            # Chuẩn bị data cho variations
+            commune_data = {
+                'ten_phuong_xa': row[1],
+                'cap_xa': row[2],
+                'ten_quan_huyen': row[4], 
+                'cap_huyen': row[5],
+                'ten_tinh': row[7],
+                'cap_tinh': row[8]
+            }
+
+            # Tạo variations
+            variations = self.normalizer.generate_address_variations(commune_data)
+            all_text = f"{full_address} {' '.join(variations)}"
+
+            # Extract keywords
+            keywords = ' '.join(self.normalizer.extract_keywords(all_text))
+
+            # Lưu vào database
+            cursor.execute('''
+                INSERT INTO processed_addresses
+                (full_address, normalized_address, ma_tinh, ten_tinh,
+                 ma_quan_huyen, ten_quan_huyen, ma_phuong_xa, ten_phuong_xa,
+                 keywords, vector_index)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                full_address, normalized_address,
+                row[6], row[7], row[3], row[4], row[0], row[1],
+                keywords, i
+            ))
+
+            processed_count += 1
+
+            if processed_count % 1000 == 0:
+                self.logger.info(f"Progress: {processed_count}/{len(results)} addresses...")
+                self.db_manager.conn.commit()
+
+        self.db_manager.conn.commit()
+        self.logger.info(f"Completed processing {processed_count} addresses")
+
+        return processed_count
+    
+    def get_training_data(self) -> Dict[str, List]:
+        """Lấy dữ liệu để train model"""
+        cursor = self.db_manager.conn.cursor()
+        cursor.execute('''
+            SELECT id, full_address, normalized_address,
+                   ma_tinh, ten_tinh, ma_quan_huyen, ten_quan_huyen,
+                   ma_phuong_xa, ten_phuong_xa, keywords
+            FROM processed_addresses
+            ORDER BY id
+        ''')
+
+        rows = cursor.fetchall()
+        
+        training_data = {
+            'documents': [],
+            'addresses': [],
+            'metadata': []
+        }
+
+        for row in rows:
+            # Document for TF-IDF (normalized + tên các cấp)
+            doc = f"{row[2]} {row[4]} {row[6]} {row[8]} {row[9]}"
+            training_data['documents'].append(doc)
+            
+            # Full address
+            training_data['addresses'].append(row[1])
+            
+            # Metadata
+            metadata = {
+                'id': row[0],
+                'full_address': row[1],
+                'normalized_address': row[2],
+                'codes': {
+                    'province': {'code': row[3], 'name': row[4]},
+                    'district': {'code': row[5], 'name': row[6]},
+                    'commune': {'code': row[7], 'name': row[8]}
+                },
+                'keywords': row[9]
+            }
+            training_data['metadata'].append(metadata)
+
+        self.logger.info(f"Prepared training data for {len(rows)} addresses")
+        return training_data
+    
+    def update_embeddings(self, embeddings_data: List[Dict]):
+        """Cập nhật embeddings vào database"""
+        cursor = self.db_manager.conn.cursor()
+        
+        updated_count = 0
+        for item in embeddings_data:
+            address_id = item['id']
+            embedding = item['embedding']
+            
+            if embedding is not None:
+                embedding_json = json.dumps(embedding.tolist()) if hasattr(embedding, 'tolist') else json.dumps(embedding)
+                
+                cursor.execute('''
+                    UPDATE processed_addresses
+                    SET embedding_vector = ?, has_embedding = 1
+                    WHERE id = ?
+                ''', (embedding_json, address_id))
+                
+                updated_count += 1
+        
+        self.db_manager.conn.commit()
+        self.logger.info(f"Updated embeddings for {updated_count} addresses")
+        return updated_count
+    
+    def get_statistics(self) -> Dict[str, int]:
+        """Lấy thống kê dữ liệu đã xử lý"""
+        cursor = self.db_manager.conn.cursor()
+        
+        stats = {}
+        
+        # Total processed addresses
+        cursor.execute("SELECT COUNT(*) FROM processed_addresses")
+        stats['total_addresses'] = cursor.fetchone()[0]
+        
+        # Addresses with embeddings
+        cursor.execute("SELECT COUNT(*) FROM processed_addresses WHERE has_embedding = 1")
+        stats['addresses_with_embeddings'] = cursor.fetchone()[0]
+        
+        # Average keywords per address
+        cursor.execute("SELECT AVG(LENGTH(keywords) - LENGTH(REPLACE(keywords, ' ', '')) + 1) FROM processed_addresses WHERE keywords IS NOT NULL")
+        result = cursor.fetchone()[0]
+        stats['avg_keywords_per_address'] = round(result, 2) if result else 0
+        
+        # Provinces, districts, communes count
+        cursor.execute("SELECT COUNT(DISTINCT ma_tinh) FROM processed_addresses")
+        stats['unique_provinces'] = cursor.fetchone()[0]
+        
+        cursor.execute("SELECT COUNT(DISTINCT ma_quan_huyen) FROM processed_addresses")
+        stats['unique_districts'] = cursor.fetchone()[0]
+        
+        cursor.execute("SELECT COUNT(DISTINCT ma_phuong_xa) FROM processed_addresses")
+        stats['unique_communes'] = cursor.fetchone()[0]
+        
+        return stats
+    
+    def export_training_data(self, filepath: str, format_type: str = 'json'):
+        """Export training data ra file"""
+        training_data = self.get_training_data()
+        
+        if format_type.lower() == 'json':
+            with open(filepath, 'w', encoding='utf-8') as f:
+                json.dump(training_data, f, ensure_ascii=False, indent=2)
+        
+        elif format_type.lower() == 'txt':
+            with open(filepath, 'w', encoding='utf-8') as f:
+                for i, (doc, addr) in enumerate(zip(training_data['documents'], training_data['addresses'])):
+                    f.write(f"ID: {i+1}\n")
+                    f.write(f"Address: {addr}\n") 
+                    f.write(f"Document: {doc}\n")
+                    f.write("-" * 80 + "\n")
+        
+        self.logger.info(f"Exported training data to {filepath} in {format_type} format")
+    
+    def clean_processed_data(self):
+        """Dọn dẹp dữ liệu đã xử lý (xóa duplicate, normalize lại)"""
+        cursor = self.db_manager.conn.cursor()
+        
+        # Xóa duplicates dựa trên full_address
+        cursor.execute('''
+            DELETE FROM processed_addresses 
+            WHERE id NOT IN (
+                SELECT MIN(id) FROM processed_addresses 
+                GROUP BY full_address
+            )
+        ''')
+        
+        deleted_count = cursor.rowcount
+        
+        # Re-normalize tất cả normalized_address
+        cursor.execute('SELECT id, full_address FROM processed_addresses')
+        rows = cursor.fetchall()
+        
+        updated_count = 0
+        for row in rows:
+            new_normalized = self.normalizer.normalize_text(row[1])
+            cursor.execute('''
+                UPDATE processed_addresses 
+                SET normalized_address = ?
+                WHERE id = ?
+            ''', (new_normalized, row[0]))
+            updated_count += 1
+        
+        self.db_manager.conn.commit()
+        
+        self.logger.info(f"Cleaned data: deleted {deleted_count} duplicates, updated {updated_count} normalizations")
+        return {'deleted_duplicates': deleted_count, 'updated_normalizations': updated_count}
+
+
+def process_vietnam_addresses():
+    """Hàm tiện ích để xử lý dữ liệu địa chỉ"""
+    db_manager = DatabaseManager()
+    processor = AddressDataProcessor(db_manager)
+    
+    print("Starting address data processing...")
+    
+    # Process all addresses
+    count = processor.process_all_addresses()
+    
+    # Get statistics
+    stats = processor.get_statistics()
+    
+    print("Processing completed!")
+    print(f"Processed {count} addresses")
+    print(f"Statistics:")
+    for key, value in stats.items():
+        print(f"  - {key}: {value}")
+    
+    return processor
+
+
+if __name__ == "__main__":
+    # Test processing
+    processor = process_vietnam_addresses()
+    
+    # Export sample data
+    processor.export_training_data("training_data_sample.json")
+    print("Exported training data sample")

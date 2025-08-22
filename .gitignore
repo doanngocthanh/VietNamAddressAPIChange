@@ -1,0 +1,38 @@
+# General
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.sqlite3
+*.log
+*.bak
+*.swp
+*.swo
+*.tmp
+*.DS_Store
+.env
+
+# VSCode
+.vscode/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Node
+node_modules/
+
+# OS
+Thumbs.db
+Desktop.ini
+
+# Others
+*.egg-info/
+dist/
+build/
+*.tar.gz
+*.zip
+*.egg
+
+# Exclude .env from git
+!.env

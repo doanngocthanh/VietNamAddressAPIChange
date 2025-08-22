@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <title>Quản lý Normalized Address</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 40px; }
+        h1 { color: #2c3e50; }
+        table { border-collapse: collapse; width: 100%; margin-top: 20px; }
+        th, td { border: 1px solid #ccc; padding: 8px; text-align: left; }
+        th { background: #2980b9; color: #fff; }
+        tr:nth-child(even) { background: #f4f4f4; }
+        .actions { margin-top: 20px; }
+        input[type="text"] { padding: 8px; border-radius: 4px; border: 1px solid #ccc; width: 300px; }
+        button { padding: 8px 16px; margin-right: 8px; background: #2980b9; color: #fff; border: none; border-radius: 4px; cursor: pointer; }
+        button:disabled { background: #aaa; }
+    </style>
+    <script>
+        async function fetchNormalized() {
+            const res = await fetch('/api/normalized');
+            const data = await res.json();
+            let html = '';
+            data.forEach(row => {
+                html += `<tr><td>${row.id}</td><td>${row.raw_address}</td><td>${row.normalized_address}</td><td>${row.keywords}</td><td><button onclick="editRow(${row.id})">Sửa</button><button onclick="deleteRow(${row.id})">Xóa</button></td></tr>`;
+            });
+            document.getElementById('normalized-table').innerHTML = html;
+        }
+        async function addNormalized() {
+            const raw = document.getElementById('raw_address').value;
+            const res = await fetch('/api/normalized', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ raw_address: raw })
+            });
+            await fetchNormalized();
+        }
+        async function editRow(id) {
+            const newRaw = prompt('Nhập địa chỉ mới:');
+            if (!newRaw) return;
+            await fetch(`/api/normalized/${id}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ raw_address: newRaw })
+            });
+            await fetchNormalized();
+        }
+        async function deleteRow(id) {
+            if (!confirm('Xóa dòng này?')) return;
+            await fetch(`/api/normalized/${id}`, { method: 'DELETE' });
+            await fetchNormalized();
+        }
+        window.onload = fetchNormalized;
+    </script>
+</head>
+<body>
+    <h1>Quản lý Normalized Address</h1>
+    <div class="actions">
+        <input type="text" id="raw_address" placeholder="Nhập địa chỉ gốc..." />
+        <button onclick="addNormalized()">Thêm</button>
+    </div>
+    <table>
+        <thead>
+            <tr><th>ID</th><th>Địa chỉ gốc</th><th>Địa chỉ chuẩn hóa</th><th>Keywords</th><th>Hành động</th></tr>
+        </thead>
+        <tbody id="normalized-table"></tbody>
+    </table>
+</body>
+</html>

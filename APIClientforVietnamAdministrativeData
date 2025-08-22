@@ -1,0 +1,288 @@
+# api_client.py
+import requests
+import xml.etree.ElementTree as ET
+import sqlite3
+from typing import List, Dict, Optional
+import logging
+from db_config import DatabaseManager
+
+class VietnamAdministrativeAPIClient:
+    """Client để gọi API lấy dữ liệu địa danh Việt Nam"""
+    
+    def __init__(self, base_url: str = "https://danhmuchanhchinh.gso.gov.vn/DMDVHC.asmx"):
+        self.base_url = base_url
+        self.headers = {"Content-Type": "text/xml; charset=utf-8"}
+        self.session = requests.Session()
+        
+        # Setup logging
+        logging.basicConfig(level=logging.INFO)
+        self.logger = logging.getLogger(__name__)
+
+    def _call_api(self, action: str, body: str) -> Optional[ET.Element]:
+        """Gọi SOAP API và trả về XML Element"""
+        headers = self.headers.copy()
+        headers["SOAPAction"] = f"http://tempuri.org/{action}"
+
+        envelope = f"""
+        <soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                       xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                       xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+          <soap:Body>
+            {body}
+          </soap:Body>
+        </soap:Envelope>
+        """.strip()
+
+        try:
+            resp = self.session.post(
+                self.base_url, 
+                data=envelope.encode("utf-8"), 
+                headers=headers, 
+                timeout=30
+            )
+            resp.raise_for_status()
+            return ET.fromstring(resp.text)
+        except Exception as e:
+            self.logger.error(f"API call failed for action {action}: {e}")
+            return None
+
+    def get_provinces(self, date: str = "2025-08-01") -> List[Dict[str, str]]:
+        """Lấy danh sách tỉnh/thành phố"""
+        body = f"""<DanhMucTinh xmlns="http://tempuri.org/"><DenNgay>{date}</DenNgay></DanhMucTinh>"""
+        root = self._call_api("DanhMucTinh", body)
+        return self._parse_result(root)
+
+    def get_districts(self, ma_tinh: str, date: str = "2025-08-01") -> List[Dict[str, str]]:
+        """Lấy danh sách quận/huyện của một tỉnh"""
+        body = f"""<DanhMucQuanHuyen xmlns="http://tempuri.org/"><DenNgay>{date}</DenNgay><Tinh>{ma_tinh}</Tinh></DanhMucQuanHuyen>"""
+        root = self._call_api("DanhMucQuanHuyen", body)
+        return self._parse_result(root)
+
+    def get_communes(self, ma_tinh: str, ma_huyen: str, date: str = "2025-08-01") -> List[Dict[str, str]]:
+        """Lấy danh sách xã/phường của một quận/huyện"""
+        body = f"""<DanhMucPhuongXa xmlns="http://tempuri.org/"><DenNgay>{date}</DenNgay><Tinh>{ma_tinh}</Tinh><QuanHuyen>{ma_huyen}</QuanHuyen></DanhMucPhuongXa>"""
+        root = self._call_api("DanhMucPhuongXa", body)
+        return self._parse_result(root)
+
+    def _parse_result(self, root: Optional[ET.Element]) -> List[Dict[str, str]]:
+        """Parse XML response thành list dictionary"""
+        if root is None:
+            return []
+
+        def find_no_ns(elem, name):
+            """Tìm element không quan tâm namespace"""
+            for child in elem.iter():
+                if child.tag.split('}')[-1] == name:
+                    return child
+            return None
+
+        doc_elem = find_no_ns(root, "DocumentElement")
+        if doc_elem is None:
+            return []
+
+        items = []
+        for table in doc_elem:
+            if table.tag.split('}')[-1] == "TABLE":
+                record = {
+                    child.tag.split('}')[-1]: (child.text or "") 
+                    for child in table
+                }
+                items.append(record)
+        
+        return items
+
+
+class DataSyncManager:
+    """Quản lý việc đồng bộ dữ liệu từ API vào database"""
+    
+    def __init__(self, db_manager: DatabaseManager = None):
+        self.db_manager = db_manager or DatabaseManager()
+        self.api_client = VietnamAdministrativeAPIClient()
+        self.logger = logging.getLogger(__name__)
+    
+    def sync_all_data(self, date: str = "2025-08-01") -> Dict[str, int]:
+        """Đồng bộ toàn bộ dữ liệu địa danh"""
+        stats = {"provinces": 0, "districts": 0, "communes": 0, "errors": 0}
+        
+        try:
+            self.logger.info("Starting full data sync...")
+            
+            # 1. Sync provinces
+            provinces = self.api_client.get_provinces(date)
+            if provinces:
+                self._save_provinces(provinces)
+                stats["provinces"] = len(provinces)
+                self.logger.info(f"Synced {len(provinces)} provinces")
+                
+                # 2. Sync districts and communes for each province
+                for i, province in enumerate(provinces):
+                    ma_tinh = province.get('MaTinh', '')
+                    ten_tinh = province.get('TenTinh', '')
+                    
+                    if not ma_tinh:
+                        continue
+                    
+                    try:
+                        # Sync districts
+                        districts = self.api_client.get_districts(ma_tinh, date)
+                        if districts:
+                            self._save_districts(districts, ma_tinh)
+                            stats["districts"] += len(districts)
+                            
+                            # Sync communes for each district
+                            for district in districts:
+                                ma_quan_huyen = district.get('MaQuanHuyen', district.get('MaHuyen', ''))
+                                if not ma_quan_huyen:
+                                    continue
+                                
+                                try:
+                                    communes = self.api_client.get_communes(ma_tinh, ma_quan_huyen, date)
+                                    if communes:
+                                        self._save_communes(communes, ma_tinh, ma_quan_huyen)
+                                        stats["communes"] += len(communes)
+                                except Exception as e:
+                                    self.logger.error(f"Error syncing communes for {ma_quan_huyen}: {e}")
+                                    stats["errors"] += 1
+                    
+                    except Exception as e:
+                        self.logger.error(f"Error syncing districts for {ten_tinh}: {e}")
+                        stats["errors"] += 1
+                    
+                    # Progress update
+                    if (i + 1) % 5 == 0:
+                        self.logger.info(f"Progress: {i+1}/{len(provinces)} provinces processed")
+            
+            self.logger.info(f"Sync completed. Stats: {stats}")
+            return stats
+            
+        except Exception as e:
+            self.logger.error(f"Sync failed: {e}")
+            stats["errors"] += 1
+            return stats
+    
+    def _save_provinces(self, provinces: List[Dict[str, str]]):
+        """Lưu danh sách tỉnh vào database"""
+        from address_normalizer import ImprovedAddressNormalizer
+        normalizer = ImprovedAddressNormalizer(self.db_manager)
+        
+        cursor = self.db_manager.conn.cursor()
+        
+        for province in provinces:
+            ma_tinh = province.get('MaTinh', '')
+            ten_tinh = province.get('TenTinh', '')
+            cap = province.get('Cap', 'Tỉnh')
+
+            if ma_tinh and ten_tinh:
+                cursor.execute('''
+                    INSERT OR REPLACE INTO provinces
+                    (ma_tinh, ten_tinh, ten_tinh_normalized, cap)
+                    VALUES (?, ?, ?, ?)
+                ''', (ma_tinh, ten_tinh, normalizer.normalize_text(ten_tinh), cap))
+        
+        self.db_manager.conn.commit()
+
+    def _save_districts(self, districts: List[Dict[str, str]], ma_tinh: str):
+        """Lưu danh sách quận/huyện vào database"""
+        from address_normalizer import ImprovedAddressNormalizer
+        normalizer = ImprovedAddressNormalizer(self.db_manager)
+        
+        cursor = self.db_manager.conn.cursor()
+        
+        for district in districts:
+            ma_quan_huyen = district.get('MaQuanHuyen', district.get('MaHuyen', ''))
+            ten_quan_huyen = district.get('TenQuanHuyen', district.get('TenHuyen', ''))
+            cap = district.get('Cap', 'Huyện')
+
+            if ma_quan_huyen and ten_quan_huyen:
+                cursor.execute('''
+                    INSERT OR REPLACE INTO districts
+                    (ma_quan_huyen, ten_quan_huyen, ten_quan_huyen_normalized, ma_tinh, cap)
+                    VALUES (?, ?, ?, ?, ?)
+                ''', (ma_quan_huyen, ten_quan_huyen, normalizer.normalize_text(ten_quan_huyen), ma_tinh, cap))
+        
+        self.db_manager.conn.commit()
+
+    def _save_communes(self, communes: List[Dict[str, str]], ma_tinh: str, ma_quan_huyen: str):
+        """Lưu danh sách xã/phường vào database"""
+        from address_normalizer import ImprovedAddressNormalizer
+        normalizer = ImprovedAddressNormalizer(self.db_manager)
+        
+        cursor = self.db_manager.conn.cursor()
+        
+        for commune in communes:
+            ma_phuong_xa = commune.get('MaPhuongXa', commune.get('MaXa', ''))
+            ten_phuong_xa = commune.get('TenPhuongXa', commune.get('TenXa', ''))
+            cap = commune.get('Cap', 'Xã')
+
+            if ma_phuong_xa and ten_phuong_xa:
+                cursor.execute('''
+                    INSERT OR REPLACE INTO communes
+                    (ma_phuong_xa, ten_phuong_xa, ten_phuong_xa_normalized, 
+                     ma_quan_huyen, ma_tinh, cap)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                ''', (ma_phuong_xa, ten_phuong_xa, normalizer.normalize_text(ten_phuong_xa), 
+                      ma_quan_huyen, ma_tinh, cap))
+        
+        self.db_manager.conn.commit()
+    
+    def get_sync_stats(self) -> Dict[str, int]:
+        """Lấy thống kê dữ liệu đã sync"""
+        cursor = self.db_manager.conn.cursor()
+        
+        stats = {}
+        
+        # Count provinces
+        cursor.execute("SELECT COUNT(*) FROM provinces")
+        stats["provinces"] = cursor.fetchone()[0]
+        
+        # Count districts
+        cursor.execute("SELECT COUNT(*) FROM districts")
+        stats["districts"] = cursor.fetchone()[0]
+        
+        # Count communes
+        cursor.execute("SELECT COUNT(*) FROM communes")
+        stats["communes"] = cursor.fetchone()[0]
+        
+        # Count processed addresses
+        cursor.execute("SELECT COUNT(*) FROM processed_addresses")
+        stats["processed_addresses"] = cursor.fetchone()[0]
+        
+        return stats
+    
+    def clear_all_data(self):
+        """Xóa toàn bộ dữ liệu địa danh (dùng khi cần sync lại từ đầu)"""
+        cursor = self.db_manager.conn.cursor()
+        
+        tables = ["processed_addresses", "communes", "districts", "provinces"]
+        
+        for table in tables:
+            cursor.execute(f"DELETE FROM {table}")
+        
+        self.db_manager.conn.commit()
+        self.logger.info("Cleared all administrative data")
+
+
+def sync_vietnam_addresses():
+    """Hàm tiện ích để sync dữ liệu"""
+    db_manager = DatabaseManager()
+    sync_manager = DataSyncManager(db_manager)
+    
+    print("Starting Vietnam administrative data sync...")
+    stats = sync_manager.sync_all_data()
+    
+    print("Sync completed!")
+    print(f"Synced:")
+    print(f"  - {stats['provinces']} provinces")  
+    print(f"  - {stats['districts']} districts")
+    print(f"  - {stats['communes']} communes")
+    
+    if stats['errors'] > 0:
+        print(f"  - {stats['errors']} errors occurred")
+    
+    return stats
+
+
+if __name__ == "__main__":
+    # Test sync
+    stats = sync_vietnam_addresses()
+    print(f"Final stats: {stats}")
